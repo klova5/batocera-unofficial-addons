@@ -41,9 +41,24 @@ one pinned in `install_x86_new.sh`.
   checks, update methods, hooks.
 - `updater/catalog/`: update recipes, global manifest builder, Switch
   verification, GitHub API cache, reinstall safety check.
-- `updater/converted/`: registration-aware installer adapters.
+- `updater/converted/`: registration adapters. Each one only reports
+  the installed version of an app (run with `BUA_REGISTRATION_ONLY=1`);
+  installs always run the app's current installer from the BUA repo.
+  `build_bundle.py` refuses to build if any file here still carries an
+  installer copy, because a copy frozen in the package goes stale.
 - `updater/integrations/`: optional Switch/Citron Nextendo integration.
 - `updater/translation/`: the updater's strings in all 8 languages.
 - `updater/tools/bua_update_audit.py`: mock-updates every app and reports
   any that cannot be updated.
 - `updater/install.py`: post-install step run by `install_x86_new.sh`.
+
+## Tests
+
+```
+sudo tests/run_tests.sh
+```
+
+Loads BUA and the overlay headlessly (stand-in pygame) and checks the
+install hook, adapter matching, version registration and the stale
+adapter fallback. Run it on a dev machine, not on a Batocera box: it
+needs a throwaway `/userdata` and refuses to run if one exists.

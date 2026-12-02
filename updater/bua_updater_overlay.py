@@ -1122,6 +1122,11 @@ def _build_dev_registration_adapters() -> Dict[str, str]:
         if not app:
             continue
 
+        # BUA_ADAPTER_MATCH_BY_NAME_V1: match on the app's name or its
+        # installer's file name only. The installer's folder name used to
+        # count too, which paired every docker/*.sh app with the Docker
+        # CLI adapter and RunImage Desktop (desktop/ri-desktop.sh) with
+        # the old Desktop For Batocera one.
         keys = {norm(app)}
 
         installer_path = str(
@@ -1129,9 +1134,7 @@ def _build_dev_registration_adapters() -> Dict[str, str]:
         ).strip()
 
         if installer_path:
-            ip = Path(installer_path)
-            keys.add(norm(ip.stem))
-            keys.add(norm(ip.parent.name))
+            keys.add(norm(Path(installer_path).stem))
 
         hits = [
             item
@@ -1863,6 +1866,46 @@ def get_generic_catalog_registration_snapshot(
     return result
 
 
+# BUA_STALE_ADAPTER_GUARD_V1: the registration adapters under converted/
+# were written from installers as they were when the package was built.
+# When one no longer works, or follows a different GitHub repo than the
+# app's current installer (Sunshine: LizardByte -> SunshineStream), use
+# the identity the catalog builds from the current installer instead.
+_GITHUB_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def _bua_adapter_repo_mismatch(app_name: str, upstream: Dict) -> str | None:
+    """Why the adapter's GitHub repo is not the one the app's current
+    installer uses, or None when they agree or can't be compared."""
+    owner = str((upstream or {}).get("owner") or "").strip()
+    repo = str((upstream or {}).get("repo") or "").strip()
+    if not owner or not repo:
+        return None
+    entry = get_global_manifest_entry(app_name) or {}
+    cur_owner = str(entry.get("github_owner") or "").strip()
+    cur_repo = str(entry.get("github_repo") or "").strip()
+    if not (_GITHUB_NAME.fullmatch(cur_owner) and _GITHUB_NAME.fullmatch(cur_repo)):
+        return None
+    if cur_owner.lower() == "batocera-unofficial-addons":
+        return None  # the installer only points at BUA's own files
+    if (owner.lower(), repo.lower()) == (cur_owner.lower(), cur_repo.lower()):
+        return None
+    return f"adapter tracks {owner}/{repo}, installer now uses {cur_owner}/{cur_repo}"
+
+
+def _bua_registration_fallback(app_name: str, result_data: Dict, use_cache: bool) -> Dict:
+    """The catalog identity from the current installer when there is one,
+    else result_data with its error."""
+    generic = get_generic_catalog_registration_snapshot(app_name)
+    if generic.get("supported"):
+        if result_data.get("error"):
+            print(f"[BUA] {app_name}: registration adapter not used ({result_data['error']})")
+        if use_cache:
+            REGISTRATION_SNAPSHOT_CACHE[app_name] = generic
+        return generic
+    return result_data
+
+
 def get_catalog_registration_snapshot(
     app_name: str,
     use_cache: bool = True,
@@ -2036,7 +2079,7 @@ def get_catalog_registration_snapshot(
             + (f": {detail}" if detail else "")
         )
 
-        return result_data
+        return _bua_registration_fallback(app_name, result_data, use_cache)
 
     registration = extract_install_registration(
         lines
@@ -2046,7 +2089,7 @@ def get_catalog_registration_snapshot(
         result_data["error"] = (
             "Installer emitted no registration metadata"
         )
-        return result_data
+        return _bua_registration_fallback(app_name, result_data, use_cache)
 
     normalized = normalize_install_registration(
         registration
@@ -2056,13 +2099,13 @@ def get_catalog_registration_snapshot(
         result_data["error"] = (
             "Installer emitted invalid registration metadata"
         )
-        return result_data
+        return _bua_registration_fallback(app_name, result_data, use_cache)
 
     if not normalized.get("app_version"):
         result_data["error"] = (
             "Installer registration has no app_version"
         )
-        return result_data
+        return _bua_registration_fallback(app_name, result_data, use_cache)
 
     # Converted integration adapters may only describe the
     # BUA-packaged integration artifact rather than the real
@@ -2093,6 +2136,17 @@ def get_catalog_registration_snapshot(
                 ] = generic
 
             return generic
+
+    if dev_adapter:
+        mismatch = _bua_adapter_repo_mismatch(app_name, upstream)
+        if mismatch:
+            result_data["error"] = mismatch
+            fallback = _bua_registration_fallback(app_name, result_data, use_cache)
+            if fallback is not result_data:
+                return fallback
+            # No catalog identity either: an unconfirmed version is worse
+            # than none, so record nothing.
+            return result_data
 
     result_data.update({
         "supported": True,
@@ -5571,9 +5625,17 @@ _REGISTRATION_FILES = {}
 
 
 def _hook_wrap_install(name: str, cmd: str):
-    """Before an install job: give the installer bua_register, and use a
-    registration-aware adapter where one is mapped. Registration lines
-    go to a file instead of the job's output."""
+    """Before an install job: give the installer bua_register and send
+    registration lines to a file instead of the job's output.
+
+    BUA_NO_INSTALLER_SWAP_V1: the job always runs the command BUA gave,
+    i.e. the app's current installer from the repo. This hook used to
+    replace it with the bundled copy under converted/, so installs (and
+    reinstall updates) ran installers frozen when the package was built
+    and missed every later fix (Sunshine's repo move, for one). Those
+    copies are registration adapters only now: after the job,
+    _hook_job_finished runs the mapped one with BUA_REGISTRATION_ONLY=1
+    to record the installed version, which never reaches an installer."""
     if "(Uninstall)" in name:
         return cmd, ""
     path = f"/tmp/bua-register-{os.getpid()}-{abs(hash(name))}.txt"
@@ -5582,9 +5644,6 @@ def _hook_wrap_install(name: str, cmd: str):
     except OSError:
         pass
     _REGISTRATION_FILES[name] = path
-    dev_adapter = get_dev_registration_adapter(name)
-    if dev_adapter and "BUA_PARENT_UPDATE=1;" not in cmd:
-        cmd = "source " + repr(dev_adapter)
     return cmd, f"export BUA_REGISTRATION_FILE={shlex.quote(path)}\n" + get_bua_registration_shell_helper()
 
 

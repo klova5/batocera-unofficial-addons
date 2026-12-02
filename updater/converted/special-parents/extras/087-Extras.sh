@@ -31,24 +31,9 @@ fi
 
 # ===== end BUA Extras parent registration adapter =====
 
-#!/bin/bash
-
-# Get Batocera version
-version=$(batocera-es-swissknife --version | awk '{print $1}' | sed 's/[^0-9]*//g')
-
-# Check if version is one of the supported ones
-case "$version" in
-    38|39|40|41)
-        echo "Detected Batocera version: $version"
-        mkdir -p /userdata/extra && \
-        wget -O - "https://github.com/git-developer/batocera-extra/tarball/batocera-$version" | \
-        gunzip | tar x --strip-components 1 -C /userdata/extra
-        ;;
-    *)
-        echo "Unsupported or unknown Batocera version: $version"
-        exit 1
-        ;;
-esac
-
- mkdir -p /userdata/extra && wget -O - https://github.com/git-developer/batocera-extra/tarball/main | gunzip | tar x --strip-components 1 -C /userdata/extra
- /userdata/extra/bin/extra-services register
+# BUA_ADAPTER_ONLY_V1: this file is a registration adapter only. The
+# updater runs it with BUA_REGISTRATION_ONLY=1, which exits above. It
+# used to carry a copy of the app's installer, frozen when the package
+# was built; installs now always run the app's current installer.
+echo "BUA updater: this is a registration adapter, not an installer." >&2
+exit 1

@@ -38,5 +38,9 @@ fi
 
 # ===== end BUA RGSX registration adapter =====
 
-
-'curl -L bit.ly/rgsx-install | sh'
+# BUA_ADAPTER_ONLY_V1: this file is a registration adapter only. The
+# updater runs it with BUA_REGISTRATION_ONLY=1, which exits above. It
+# used to carry a copy of the app's installer, frozen when the package
+# was built; installs now always run the app's current installer.
+echo "BUA updater: this is a registration adapter, not an installer." >&2
+exit 1
