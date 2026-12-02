@@ -33,5 +33,7 @@
   "updater_script_updated": "Script de BUA actualizado",
   "updater_script_date": "Script {date}",
   "updater_not_queued": "No se pudieron poner en cola:",
-  "updater_queue_rest": "¿Poner en cola las demás actualizaciones?"
+  "updater_queue_rest": "¿Poner en cola las demás actualizaciones?",
+  "updater_install_incomplete": "Instalación incompleta",
+  "updater_install_incomplete_detail": "No hay archivos en {folder}"
 }

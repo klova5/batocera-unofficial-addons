@@ -33,5 +33,7 @@
   "updater_script_updated": "Script do BUA atualizado",
   "updater_script_date": "Script {date}",
   "updater_not_queued": "Não foi possível adicionar à fila:",
-  "updater_queue_rest": "Adicionar as outras atualizações à fila?"
+  "updater_queue_rest": "Adicionar as outras atualizações à fila?",
+  "updater_install_incomplete": "Instalação incompleta",
+  "updater_install_incomplete_detail": "Nenhum arquivo em {folder}"
 }

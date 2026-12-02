@@ -33,5 +33,7 @@
   "updater_script_updated": "BUA-Skript aktualisiert",
   "updater_script_date": "Skript {date}",
   "updater_not_queued": "Diese konnten nicht eingereiht werden:",
-  "updater_queue_rest": "Die anderen Updates einreihen?"
+  "updater_queue_rest": "Die anderen Updates einreihen?",
+  "updater_install_incomplete": "Installation unvollständig",
+  "updater_install_incomplete_detail": "Keine Dateien in {folder}"
 }

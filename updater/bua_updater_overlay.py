@@ -3236,8 +3236,9 @@ def build_parent_update_command(
     status = selected_status or {}
     UPDATE_METHODS.pop(app_name, None)
 
-    if status.get("installer_changed") and APPS.get(app_name):
-        # The installer itself changed: only re-running it applies that.
+    if (status.get("installer_changed") or status.get("install_incomplete")) and APPS.get(app_name):
+        # The installer itself changed, or the last install left nothing
+        # on disk: only re-running it fixes that.
         UPDATE_METHODS[app_name] = "reinstall"
         return APPS[app_name], None
 
@@ -4100,7 +4101,13 @@ def get_installer_change(app_name: str) -> Dict | None:
     paths = []
     for text in (APPS.get(app_name, ""),):
         paths += _BUA_SCRIPT_PATH.findall(text)
-    cached = str((get_global_manifest_entry(app_name) or {}).get("cached_installer") or "")
+    entry = get_global_manifest_entry(app_name) or {}
+    # BUA_REFERENCED_SCRIPTS_V1: a catalog from the BUA repo lists the BUA
+    # scripts each installer runs; no copy of the installer on the box.
+    for path in entry.get("referenced_scripts") or []:
+        if isinstance(path, str) and path.endswith(".sh") and ".." not in path.split("/"):
+            paths.append(path)
+    cached = str(entry.get("cached_installer") or "")
     if cached:
         try:
             paths += _BUA_SCRIPT_PATH.findall(Path(cached).read_text(encoding="utf-8", errors="replace"))
@@ -4124,11 +4131,58 @@ def get_installer_change(app_name: str) -> Dict | None:
     }
 
 
+# BUA_INCOMPLETE_INSTALL_V1: an install BUA recorded as successful that
+# left nothing on disk (Sunshine, when a stale installer copy downloaded
+# nothing and still exited 0). The catalog lists the add-on folders each
+# installer fills (addon_dirs); if every one is missing or has no files,
+# the Updater offers a reinstall.
+ADDONS_ROOT = "/userdata/system/add-ons"
+_ADDON_DIR_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+
+
+def _has_files(path: str) -> bool:
+    for _root, _dirs, files in os.walk(path):
+        if files:
+            return True
+    return False
+
+
+def get_incomplete_install(app_name: str) -> Dict | None:
+    entry = get_global_manifest_entry(app_name) or {}
+    folders = [
+        os.path.join(ADDONS_ROOT, name)
+        for name in entry.get("addon_dirs") or []
+        if isinstance(name, str) and _ADDON_DIR_NAME.fullmatch(name)
+    ]
+    if not folders:
+        return None
+    try:
+        recorded = is_installed(app_name) or bool(get_package_state(app_name))
+    except Exception:
+        recorded = False
+    if not recorded or any(_has_files(folder) for folder in folders):
+        return None
+    return {"folders": folders}
+
+
 def get_app_version_status(app_name: str) -> Dict:
     """Release check plus installer check: an app whose BUA installer
     changed since it was installed is offered a reinstall even when its
-    version is current (BUA_INSTALLER_CHANGED_V1)."""
+    version is current (BUA_INSTALLER_CHANGED_V1), and so is an install
+    that left nothing on disk (BUA_INCOMPLETE_INSTALL_V1)."""
     status = _get_release_version_status(app_name)
+    try:
+        incomplete = get_incomplete_install(app_name)
+    except Exception:
+        incomplete = None
+    if incomplete and isinstance(status, dict):
+        status = dict(status)
+        status["install_incomplete"] = incomplete
+        if status.get("status") != "update_available" or status.get("needs_update") is not True:
+            status["status"] = "update_available"
+            status["needs_update"] = True
+            status["latest_version"] = status.get("latest_version") or status.get("installed_version") or ""
+        status["latest_update_identity"] = f"{status.get('latest_update_identity')}|incomplete"
     try:
         change = get_installer_change(app_name)
     except Exception:
@@ -4482,6 +4536,130 @@ def get_live_apps_fingerprint() -> str:
     ).hexdigest()
 
 
+# BUA_REPO_CATALOG_V1: the update catalog comes from BUA's main branch
+# (app/update-catalog.json, rebuilt by the repo's CI whenever an installer
+# or apps_x86.json changes), so new add-ons and installer fixes reach the
+# Updater without a new package release. The last copy downloaded is kept
+# outside the package folder, so it survives package updates. When it is
+# missing or doesn't cover every app in BUA's live list, the Updater falls
+# back to rebuilding the catalog on the box, as before.
+REPO_CATALOG_URL = (
+    "https://raw.githubusercontent.com/batocera-unofficial-addons/"
+    "batocera-unofficial-addons/main/app/update-catalog.json"
+)
+REPO_CATALOG_CACHE = Path(
+    "/userdata/system/add-ons/bua/.updater-cache/update-catalog.json"
+)
+REPO_CATALOG_MAX_BYTES = 16 * 1024 * 1024
+# Outside the Updater screen, download at most this often.
+REPO_CATALOG_MIN_AGE = 600
+_REPO_CATALOG_LOCK = threading.Lock()
+
+
+def _valid_catalog(payload) -> bool:
+    if not isinstance(payload, dict) or payload.get("schema") != 1:
+        return False
+    apps = payload.get("apps")
+    if not isinstance(apps, list) or not apps:
+        return False
+    return all(
+        isinstance(entry, dict)
+        and isinstance(entry.get("app"), str)
+        and entry["app"].strip()
+        for entry in apps
+    )
+
+
+def download_repo_catalog(timeout: float = 10, force: bool = True) -> bool:
+    """Download app/update-catalog.json from BUA's main branch into the
+    cache. True when the cache holds a catalog afterwards (this one or
+    an earlier download)."""
+    with _REPO_CATALOG_LOCK:
+        try:
+            age = time.time() - REPO_CATALOG_CACHE.stat().st_mtime
+        except OSError:
+            age = None
+        if not force and age is not None and age < REPO_CATALOG_MIN_AGE:
+            return True
+        try:
+            request = urllib.request.Request(
+                REPO_CATALOG_URL,
+                headers={"User-Agent": "BUA-Updater", "Cache-Control": "no-cache"},
+            )
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read(REPO_CATALOG_MAX_BYTES + 1)
+            if len(raw) > REPO_CATALOG_MAX_BYTES:
+                raise ValueError("catalog is too large")
+            if not _valid_catalog(json.loads(raw.decode("utf-8"))):
+                raise ValueError("not an update catalog")
+            REPO_CATALOG_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            partial = REPO_CATALOG_CACHE.with_name(REPO_CATALOG_CACHE.name + ".part")
+            partial.write_bytes(raw)
+            os.replace(partial, REPO_CATALOG_CACHE)
+        except Exception as exc:
+            print(f"[BUA] Update catalog not downloaded: {exc}")
+        return REPO_CATALOG_CACHE.is_file()
+
+
+def refresh_registration_adapters():
+    """Map apps to registration adapters again, for a new catalog."""
+    wine_manager = DEV_REGISTRATION_ADAPTERS.get("Wine Manager")
+    fresh = _build_dev_registration_adapters()
+    DEV_REGISTRATION_ADAPTERS.clear()
+    DEV_REGISTRATION_ADAPTERS.update(fresh)
+    if wine_manager:
+        DEV_REGISTRATION_ADAPTERS["Wine Manager"] = wine_manager
+
+
+def install_repo_catalog() -> bool:
+    """Make the downloaded catalog the one the Updater uses, if it covers
+    every app in BUA's live list. True when it is in use."""
+    with _REPO_CATALOG_LOCK:
+        try:
+            raw = REPO_CATALOG_CACHE.read_bytes()
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return False
+        if not _valid_catalog(payload) or not APPS:
+            return False
+        names = {entry["app"] for entry in payload["apps"]}
+        missing = [app for app in APPS if app not in names]
+        if missing:
+            print(
+                f"[BUA] Update catalog from the BUA repo lacks {len(missing)} app(s) "
+                f"({', '.join(missing[:3])}); rebuilding on this box instead"
+            )
+            return False
+        live = get_live_apps_fingerprint()
+        try:
+            if GLOBAL_MANIFEST_PATH.read_bytes() == raw and _read_manifest_fingerprint() == live:
+                return True
+        except OSError:
+            pass
+        try:
+            GLOBAL_MANIFEST_PATH.parent.mkdir(parents=True, exist_ok=True)
+            partial = GLOBAL_MANIFEST_PATH.with_name(GLOBAL_MANIFEST_PATH.name + ".part")
+            partial.write_bytes(raw)
+            os.replace(partial, GLOBAL_MANIFEST_PATH)
+            GLOBAL_MANIFEST_FINGERPRINT_PATH.write_text(live + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"[BUA] Update catalog from the BUA repo not used: {exc}")
+            return False
+    REGISTRATION_SNAPSHOT_CACHE.clear()
+    refresh_registration_adapters()
+    print("[BUA] Using the update catalog from the BUA repo")
+    return True
+
+
+def _repo_catalog_startup():
+    """At BUA start: download the catalog in the background, so a box
+    that is offline doesn't wait for it."""
+    threading.Thread(
+        target=lambda: download_repo_catalog(timeout=8, force=False),
+        daemon=True,
+    ).start()
+
+
 _GLOBAL_MANIFEST_LOCK = threading.Lock()
 
 
@@ -4620,6 +4798,7 @@ def ensure_global_manifest_current(progress=None) -> Dict:
             # Registration snapshots may have been generated from the old
             # catalog. Force subsequent version checks to use the new manifest.
             REGISTRATION_SNAPSHOT_CACHE.clear()
+            refresh_registration_adapters()
 
             result["rebuilt"] = True
             result["current"] = True
@@ -4930,6 +5109,8 @@ class UpdaterScreen(BaseScreen):
                 self.scan_progress = tr("updater_refreshing_catalog_progress",
                                         "Refreshing update catalog ({done}/{total})", done=done, total=total)
 
+            download_repo_catalog()
+            install_repo_catalog()
             manifest_refresh = (
                 ensure_global_manifest_current(manifest_progress)
             )
@@ -5053,7 +5234,14 @@ class UpdaterScreen(BaseScreen):
 
                     reinstall = bool(update_cmd) and UPDATE_METHODS.get(app) == "reinstall"
                     script_change = app_status.get("installer_changed")
-                    if update_cmd and script_change:
+                    incomplete = app_status.get("install_incomplete")
+                    if update_cmd and incomplete:
+                        status = tr("updater_install_incomplete", "Install incomplete")
+                        needs = True
+                        untracked_apps.add(app)  # may have been removed on purpose: not pre-ticked
+                        details.append(tr("updater_install_incomplete_detail", "No files in {folder}",
+                                          folder=", ".join(incomplete["folders"])))
+                    elif update_cmd and script_change:
                         status = tr("updater_script_updated", "BUA script updated")
                         needs = True
                         if get_reinstall_safety(app).get("verdict") != "keeps_settings":
@@ -5667,6 +5855,10 @@ def _hook_job_finished(job_name: str, success: bool):
         return
     if apply_install_registration(job_name, lines):
         return
+    try:
+        install_repo_catalog()  # BUA_REPO_CATALOG_V1: the newest catalog we have
+    except Exception as exc:
+        print(f"[BUA] Update catalog check failed: {exc}")
     snapshot = get_catalog_registration_snapshot(job_name)
     registration = (snapshot.get("registration") or {}) if snapshot.get("supported") else {}
     registered = False
@@ -5685,6 +5877,7 @@ def _hook_job_finished(job_name: str, success: bool):
 BUA_HOOKS["wrap_install"].append(_hook_wrap_install)
 BUA_HOOKS["job_finished"].append(_hook_job_finished)
 BUA_HOOKS["startup"].append(repair_optional_integrations)
+BUA_HOOKS["startup"].append(_repo_catalog_startup)
 
 
 def _bua_emit_shell(quoted_marker: str) -> str:

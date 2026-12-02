@@ -33,5 +33,7 @@
   "updater_script_updated": "Script BUA mis à jour",
   "updater_script_date": "Script {date}",
   "updater_not_queued": "Impossible de mettre en file d'attente :",
-  "updater_queue_rest": "Mettre les autres mises à jour en file d'attente ?"
+  "updater_queue_rest": "Mettre les autres mises à jour en file d'attente ?",
+  "updater_install_incomplete": "Installation incomplète",
+  "updater_install_incomplete_detail": "Aucun fichier dans {folder}"
 }
