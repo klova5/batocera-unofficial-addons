@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse, urlsplit
@@ -21,7 +22,18 @@ except Exception:  # pragma: no cover - keep the builder working without it
 
 FRONTEND = Path("/userdata/system/add-ons/bua/updater/bua_installerx86.py")
 
-OUTDIR = Path("/userdata/system/add-ons/bua/updater/catalog/global")
+# BUA_REPO_CATALOG_V1: the same builder makes the catalog on a box and in
+# the BUA repo's CI (app/update-catalog.json).
+#   BUA_LOCAL_REPO=<checkout>  read app/apps_x86.json and every installer
+#                              hosted in the BUA repo from that checkout,
+#                              not the network, and write nothing that
+#                              only exists on one machine
+#   BUA_CATALOG_OUTDIR=<dir>   where the JSON/CSV/summary go
+LOCAL_REPO = os.environ.get("BUA_LOCAL_REPO", "").strip()
+OUTDIR = Path(
+    os.environ.get("BUA_CATALOG_OUTDIR", "").strip()
+    or "/userdata/system/add-ons/bua/updater/catalog/global"
+)
 CACHEDIR = OUTDIR / "installer-cache"
 
 JSON_OUT = OUTDIR / "global-update-manifest.json"
@@ -285,6 +297,8 @@ def extract_apps():
     )
 
     try:
+        if LOCAL_REPO:
+            raise RuntimeError("repo mode: the app list comes from app/apps_x86.json")
         req = urllib.request.Request(
             upstream_url,
             headers={
@@ -351,8 +365,11 @@ def extract_apps():
                 "Cache-Control": "no-cache",
             },
         )
-        with urllib.request.urlopen(req, timeout=25) as response:
-            raw = response.read(2 * 1024 * 1024 + 1)
+        if LOCAL_REPO:
+            raw = (Path(LOCAL_REPO) / "app" / "apps_x86.json").read_bytes()
+        else:
+            with urllib.request.urlopen(req, timeout=25) as response:
+                raw = response.read(2 * 1024 * 1024 + 1)
 
         if len(raw) > 2 * 1024 * 1024:
             raise ValueError("Official catalog exceeds size limit")
@@ -437,7 +454,46 @@ URL_RE = re.compile(
 )
 
 
+# Installer URLs that point into the BUA repo's main branch, in every
+# form BUA uses (github.com/.../raw/[refs/heads/]main/..., and
+# raw.githubusercontent.com/.../[refs/heads/]main/...).
+_BUA_REPO_FILE = re.compile(
+    r"^https://(?:github\.com/batocera-unofficial-addons/batocera-unofficial-addons/raw"
+    r"|raw\.githubusercontent\.com/batocera-unofficial-addons/batocera-unofficial-addons)"
+    r"/(?:refs/heads/)?main/([^?#]+)$",
+    re.I,
+)
+
+# BUA scripts an installer pulls in (same pattern as the overlay's
+# _BUA_SCRIPT_PATH), so the updater can tell when one of them changed
+# without a copy of the installer on the box.
+_BUA_SCRIPT_PATH = re.compile(
+    r"batocera-unofficial-addons/batocera-unofficial-addons/(?:raw/)?(?:refs/heads/)?main/([^\s\"'|;)]+?\.sh)"
+)
+
+
+def local_repo_file(url):
+    """The checkout's copy of a BUA-hosted file, or None."""
+    if not LOCAL_REPO:
+        return None
+    match = _BUA_REPO_FILE.match(str(url or "").strip())
+    if not match:
+        return None
+    root = Path(LOCAL_REPO).resolve()
+    path = (root / urllib.parse.unquote(match.group(1))).resolve()
+    if root not in path.parents or not path.is_file():
+        return None
+    return path
+
+
 def fetch(url):
+    local = local_repo_file(url)
+    if local is not None:
+        return local.read_bytes()
+    if LOCAL_REPO and _BUA_REPO_FILE.match(str(url or "").strip()):
+        # A BUA-hosted file missing from the checkout: report it, don't
+        # silently read whatever main served last.
+        raise FileNotFoundError(f"not in this checkout: {url}")
     req = urllib.request.Request(
         url,
         headers={
@@ -1178,6 +1234,7 @@ def _build_record(index, app):
         "conversion_status": None,
         "cached_installer": None,
         "reinstall_safety": None,
+        "referenced_scripts": [],
     })
 
     if not url:
@@ -1206,12 +1263,17 @@ def _build_record(index, app):
             f"{safe_filename(name)}.sh"
         )
 
-        cache_path = CACHEDIR / cache_name
-        cache_path.write_bytes(raw)
+        if not LOCAL_REPO:
+            cache_path = CACHEDIR / cache_name
+            cache_path.write_bytes(raw)
 
-        record["cached_installer"] = str(
-            cache_path
-        )
+            record["cached_installer"] = str(
+                cache_path
+            )
+        record["referenced_scripts"] = sorted(set(
+            p for p in _BUA_SCRIPT_PATH.findall(script)
+            if not p.endswith("_uninstall.sh")
+        ))
         record["reinstall_safety"] = _reinstall_safety(script)
 
         urls = extract_urls(script)
@@ -1348,7 +1410,7 @@ for item in manifest:
 
 payload = {
     "schema": 1,
-    "frontend": str(FRONTEND),
+    "frontend": "repo" if LOCAL_REPO else str(FRONTEND),
     "bua_base_url": BUA_BASE_URL,
     "total_apps": len(manifest),
     "summary": {
