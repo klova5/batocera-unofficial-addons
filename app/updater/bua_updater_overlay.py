@@ -1487,6 +1487,8 @@ def get_generic_catalog_registration_snapshot(
 # app's current installer (Sunshine: LizardByte -> SunshineStream), use
 # the identity the catalog builds from the current installer instead.
 _GITHUB_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_INSTALLER_GITHUB_URL = re.compile(
+    r"https?://(?:api\.)?github\.com/(?:repos/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#]|$)", re.I)
 
 
 def _bua_adapter_repo_mismatch(app_name: str, upstream: Dict) -> str | None:
@@ -1501,8 +1503,21 @@ def _bua_adapter_repo_mismatch(app_name: str, upstream: Dict) -> str | None:
     cur_repo = str(entry.get("github_repo") or "").strip()
     if not (_GITHUB_NAME.fullmatch(cur_owner) and _GITHUB_NAME.fullmatch(cur_repo)):
         return None
+    # BUA_BUA_HOSTED_MISMATCH_V1: an installer that downloads BUA's own
+    # copy (Lutris, OBS, Warzone 2100, ...) installs that copy, not the
+    # upstream release the adapter follows. Comparing against upstream
+    # offered reinstalls that changed nothing and recorded versions that
+    # were never installed, so that counts as a mismatch too, unless the
+    # installer also downloads from the adapter's repo (PeaZip on ARM).
     if cur_owner.lower() == "batocera-unofficial-addons":
-        return None  # the installer only points at BUA's own files
+        for url in entry.get("all_urls") or []:
+            # Installer URLs only: github.com/OWNER/REPO/... and the
+            # API form the installer itself uses (PeaZip's ARM lookup).
+            m = _INSTALLER_GITHUB_URL.match(str(url))
+            if m and (m.group(1).lower(), m.group(2).lower()) == (owner.lower(), repo.lower()):
+                return None
+        if (owner.lower(), repo.lower()) != (cur_owner.lower(), cur_repo.lower()):
+            return f"adapter tracks {owner}/{repo}, installer downloads BUA's own copy"
     if (owner.lower(), repo.lower()) == (cur_owner.lower(), cur_repo.lower()):
         return None
     return f"adapter tracks {owner}/{repo}, installer now uses {cur_owner}/{cur_repo}"
@@ -1553,6 +1568,8 @@ def _bua_follow_moved_repo(app_name: str, adapter_text: str) -> str:
         return adapter_text
     entry = get_global_manifest_entry(app_name) or {}
     new_owner, new_repo = str(entry.get("github_owner")), str(entry.get("github_repo"))
+    if new_owner.lower() == "batocera-unofficial-addons":
+        return adapter_text  # BUA's own copy, not a repo the old one moved to
     if not (_GITHUB_NAME.fullmatch(old_owner) and _GITHUB_NAME.fullmatch(old_repo)):
         return adapter_text
     if not _github_repo_moved(old_owner, old_repo, new_owner, new_repo):

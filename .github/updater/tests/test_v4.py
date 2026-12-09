@@ -59,6 +59,22 @@ check("Sunshine adapter (LizardByte) flagged as stale",
       bool(mm("Sunshine", {"owner": "LizardByte", "repo": "Sunshine"})))
 check("same repo is not flagged", mm("Sunshine", {"owner": "SunshineStream", "repo": "sunshine"}) is None)
 check("unparsed catalog repo is not flagged", mm("OpenRA", {"owner": "OpenRA", "repo": "OpenRA"}) is None)
+# Installers that download BUA's own copy install that copy, not upstream's.
+for app, owner, repo in (("Lutris", "lutris", "lutris"), ("OBS", "obsproject", "obs-studio"),
+                         ("Warzone 2100", "Warzone2100", "warzone2100")):
+    check(f"{app}: upstream adapter flagged, installer downloads BUA's copy",
+          bool(mm(app, {"owner": owner, "repo": repo})))
+check("PeaZip not flagged: its installer downloads from peazip/PeaZip on ARM",
+      mm("PeaZip", {"owner": "peazip", "repo": "PeaZip"}) is None)
+check("BUA's own repo is not flagged",
+      mm("Lutris", {"owner": "batocera-unofficial-addons", "repo": "batocera-unofficial-addons"}) is None)
+asked = []
+real_moved = g["_github_repo_moved"]
+g["_github_repo_moved"] = lambda *a: asked.append(a) or False
+lutris_adapter = "local bua_owner='lutris'\nlocal bua_repo='lutris'\n"
+check("no repo-move lookup for an app whose installer uses BUA's copy",
+      g["_bua_follow_moved_repo"]("Lutris", lutris_adapter) == lutris_adapter and not asked, str(asked))
+g["_github_repo_moved"] = real_moved
 
 fake = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False)
 fake.write('if [[ "${BUA_REGISTRATION_ONLY:-0}" == "1" ]]; then\n'
@@ -76,6 +92,20 @@ g["get_generic_catalog_registration_snapshot"] = lambda a: {"supported": False, 
 snap = g["get_catalog_registration_snapshot"]("Sunshine", use_cache=False)
 check("stale adapter and no catalog identity -> nothing recorded",
       not snap.get("supported") and "LizardByte" in str(snap.get("error")), json.dumps(snap)[:300])
+
+lutris_fake = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False)
+lutris_fake.write('if [[ "${BUA_REGISTRATION_ONLY:-0}" == "1" ]]; then\n'
+                  '  bua_register v0.5.22 github_release lutris lutris custom "" "" "" up-id; exit $?\nfi\nexit 1\n')
+lutris_fake.close()
+g["get_dev_registration_adapter"] = lambda a: lutris_fake.name if a == "Lutris" else real_adapter(a)
+g["get_generic_catalog_registration_snapshot"] = lambda a: {
+    "supported": True, "app": a, "source": "catalog",
+    "registration": {"app_version": "installer@2026-11-26", "update_identity": "installer:abc"}}
+snap = g["get_catalog_registration_snapshot"]("Lutris", use_cache=False)
+check("Lutris records what its installer installs, not upstream's latest tag",
+      snap.get("registration", {}).get("app_version") == "installer@2026-11-26", json.dumps(snap)[:300])
+os.unlink(lutris_fake.name)
+g["get_dev_registration_adapter"] = lambda a: fake.name if a == "Sunshine" else real_adapter(a)
 
 open(fake.name, "w").write('if [[ "${BUA_REGISTRATION_ONLY:-0}" == "1" ]]; then echo boom; exit 3; fi\nexit 1\n')
 g["get_generic_catalog_registration_snapshot"] = lambda a: {
