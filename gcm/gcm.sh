@@ -110,7 +110,7 @@ fi
 # Start GCM at every boot (it replaces the standard frontend after startup; switch back any time).
 # GCM 4.3 and later name the service GCM (Batocera's Services menu shows it); earlier releases GCMV36.
 if [ -f /userdata/system/services/GCM ]; then
-    batocera-services disable GCMV36
+    batocera-services disable GCMV36 >/dev/null 2>&1
     batocera-services enable GCM
 else
     batocera-services enable GCMV36
